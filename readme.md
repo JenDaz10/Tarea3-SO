@@ -7,7 +7,7 @@ Simulador en C++17 de asignación de archivos en almacenamiento secundario. Impl
 
 ## Cómo compilar y ejecutar
 
-Se probó en Linux (Ubuntu). Hace falta `g++` con soporte para C++17.
+Se probó en Ubuntu(WSL). Hace falta `g++` con soporte para C++17.
 
 ```bash
 g++ -Wall -Wextra -std=c++17 -lpthread main.cpp -o simulador
@@ -118,5 +118,5 @@ Con discos grandes la simulación puede tardar varios minutos en llenarse. Estos
 
 | Mecanismo | Disco | Bloque | Archivos |
 |---|---|---|---|
-| Contigua o enlazada | 2 MB | 4 KB | 20 a 100 KB |
-| Indexada (se ven varios bloques índice) | 16 MB | 1 KB | 300 a 600 KB |
+| Contigua o enlazada | 1 MB | 1 KB | 20 a 70 KB |
+| Indexada (se ven varios bloques índice) | 8 MB | 1 KB | 300 a 400 KB |
