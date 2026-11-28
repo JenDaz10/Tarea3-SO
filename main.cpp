@@ -2,6 +2,11 @@
 #include <vector>
 #include <string>
 #include <random>
+#include <thread>
+#include <mutex>
+#include <atomic>
+#include <chrono>
+#include <iomanip>
 #include <algorithm>
 #include <cstdint>
 
@@ -48,9 +53,11 @@ private:
     long long total_accesses = 0;
     long long access_operations = 0;
     std::string stop_reason = "Simulacion finalizada.";
-    bool running = true;
 
+    std::mutex mtx;
+    std::atomic<bool> running{true};
     std::mt19937 rng;
+
     static constexpr int POINTER_SIZE_BYTES = 4;
 
     int calculate_external_fragmentation_blocks() const {
@@ -97,6 +104,15 @@ private:
         return found;
     }
 
+    void interruptible_sleep_ms(int total_ms) {
+        int elapsed = 0;
+        while (running.load() && elapsed < total_ms) {
+            int step = std::min(100, total_ms - elapsed);
+            std::this_thread::sleep_for(std::chrono::milliseconds(step));
+            elapsed += step;
+        }
+    }
+
 public:
     DiskSimulator(int disk_mb, int block_kb, Mechanism mech, int min_kb, int max_kb)
         : disk_size_mb(disk_mb),
@@ -111,7 +127,8 @@ public:
           rng(std::random_device{}()) {}
 
     void create_file_event() {
-        if (!running) return;
+        std::lock_guard<std::mutex> lock(mtx);
+        if (!running.load()) return;
 
         std::uniform_int_distribution<int> dist(min_file_kb, max_file_kb);
         int file_size_kb = dist(rng);
@@ -126,15 +143,18 @@ public:
             if (blocks_needed == 0) blocks_needed = 1;
 
             if (free_blocks < blocks_needed) {
-                stop_reason = "Espacio insuficiente en disco.";
-                running = false;
+                stop_reason = "Espacio insuficiente en disco (requeridos: " + std::to_string(blocks_needed) +
+                              " bloques, libres: " + std::to_string(free_blocks) + ").";
+                running.store(false);
                 return;
             }
 
             int start = find_contiguous_space(blocks_needed);
             if (start == -1) {
-                stop_reason = "Fragmentacion externa impide asignacion contigua.";
-                running = false;
+                stop_reason = "Fragmentacion externa impide asignacion contigua (requeridos: " +
+                              std::to_string(blocks_needed) + " bloques contiguos, libres totales: " +
+                              std::to_string(free_blocks) + ").";
+                running.store(false);
                 return;
             }
 
@@ -155,8 +175,9 @@ public:
             if (blocks_needed == 0) blocks_needed = 1;
 
             if (free_blocks < blocks_needed) {
-                stop_reason = "Espacio insuficiente en disco para asignacion enlazada.";
-                running = false;
+                stop_reason = "Espacio insuficiente en disco para asignacion enlazada (requeridos: " +
+                              std::to_string(blocks_needed) + " bloques, libres: " + std::to_string(free_blocks) + ").";
+                running.store(false);
                 return;
             }
 
@@ -187,8 +208,11 @@ public:
 
             int total_needed = data_blocks_needed + index_blocks_needed;
             if (free_blocks < total_needed) {
-                stop_reason = "Espacio insuficiente en disco para asignacion indexada.";
-                running = false;
+                stop_reason = "Espacio insuficiente en disco para asignacion indexada (requeridos: " +
+                              std::to_string(total_needed) + " bloques [" + std::to_string(data_blocks_needed) +
+                              " datos + " + std::to_string(index_blocks_needed) + " indice], libres: " +
+                              std::to_string(free_blocks) + ").";
+                running.store(false);
                 return;
             }
 
@@ -235,7 +259,8 @@ public:
     }
 
     void delete_file_event() {
-        if (!running || files.empty()) return;
+        std::lock_guard<std::mutex> lock(mtx);
+        if (!running.load() || files.empty()) return;
 
         std::uniform_int_distribution<size_t> dist(0, files.size() - 1);
         size_t idx = dist(rng);
@@ -264,7 +289,8 @@ public:
     }
 
     void access_file_event() {
-        if (!running || files.empty()) return;
+        std::lock_guard<std::mutex> lock(mtx);
+        if (!running.load() || files.empty()) return;
 
         std::uniform_int_distribution<size_t> file_dist(0, files.size() - 1);
         const FileInfo& f = files[file_dist(rng)];
@@ -321,12 +347,67 @@ public:
                   << " | Accesos requeridos: " << accesses << "\n";
     }
 
-    void test_operations() {
-        std::cout << "\n=== PRUEBA DE OPERACIONES ===\n";
-        create_file_event();
-        create_file_event();
-        access_file_event();
-        delete_file_event();
+    void run() {
+        std::cout << "\n=== INICIANDO SIMULACION ===\n";
+        std::cout << "Disco: " << disk_size_mb << " MB | Bloque: " << block_size_kb
+                  << " KB | Total bloques: " << total_blocks << "\n";
+        std::cout << "Rango archivos: [" << min_file_kb << " KB, " << max_file_kb << " KB]\n";
+        std::cout << "Los eventos de eliminacion y acceso comenzaran a los 30 segundos...\n\n";
+
+        std::thread creator_thread([this]() {
+            while (running.load()) {
+                create_file_event();
+                interruptible_sleep_ms(2000);
+            }
+        });
+
+        std::thread deleter_thread([this]() {
+            interruptible_sleep_ms(30000);
+            while (running.load()) {
+                delete_file_event();
+                interruptible_sleep_ms(5000);
+            }
+        });
+
+        std::thread accessor_thread([this]() {
+            interruptible_sleep_ms(30000);
+            while (running.load()) {
+                access_file_event();
+                interruptible_sleep_ms(5000);
+            }
+        });
+
+        creator_thread.join();
+        deleter_thread.join();
+        accessor_thread.join();
+
+        print_statistics();
+    }
+
+    void print_statistics() {
+        int used_blocks = total_blocks - free_blocks;
+        double usage_pct = (static_cast<double>(used_blocks) / total_blocks) * 100.0;
+        int ext_frag_blocks = calculate_external_fragmentation_blocks();
+        double ext_frag_pct = (static_cast<double>(ext_frag_blocks) / total_blocks) * 100.0;
+        double avg_accesses = (access_operations > 0)
+                                  ? (static_cast<double>(total_accesses) / static_cast<double>(access_operations))
+                                  : 0.0;
+
+        std::cout << "\n=============================================\n";
+        std::cout << "          SIMULACION FINALIZADA              \n";
+        std::cout << "=============================================\n";
+        std::cout << "Motivo de termino: " << stop_reason << "\n\n";
+        std::cout << std::fixed << std::setprecision(2);
+        std::cout << "Utilizacion del disco: " << used_blocks << " / " << total_blocks
+                  << " bloques (" << usage_pct << "%)\n";
+        std::cout << "Archivos creados:      " << files_created << "\n";
+        std::cout << "Archivos eliminados:   " << files_deleted << "\n";
+        std::cout << "Archivos activos:      " << files.size() << "\n";
+        std::cout << "Fragmentacion externa: " << ext_frag_blocks << " bloques ("
+                  << (ext_frag_blocks * block_size_kb) << " KB | " << ext_frag_pct << "% del disco)\n";
+        std::cout << "Accesos realizados:    " << access_operations << "\n";
+        std::cout << "Promedio de accesos:   " << avg_accesses << " accesos/operacion\n";
+        std::cout << "=============================================\n";
     }
 };
 
@@ -383,7 +464,7 @@ int main() {
     }
 
     DiskSimulator sim(disk_mb, block_kb, static_cast<Mechanism>(mech_input), min_kb, max_kb);
-    sim.test_operations();
+    sim.run();
 
     return 0;
 }
