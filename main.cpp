@@ -9,6 +9,8 @@
 #include <iomanip>
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <cctype>
 
 enum class Mechanism {
     CONTIGUOUS = 1,
@@ -52,6 +54,9 @@ private:
     int files_deleted = 0;
     long long total_accesses = 0;
     long long access_operations = 0;
+    int frag_max_blocks = 0;
+    long long frag_sum_blocks = 0;
+    long long frag_samples = 0;
     std::string stop_reason = "Simulacion finalizada.";
 
     std::mutex mtx;
@@ -75,6 +80,14 @@ private:
             }
         }
         return free_blocks - max_hole;
+    }
+
+    int record_fragmentation() {
+        int frag = calculate_external_fragmentation_blocks();
+        if (frag > frag_max_blocks) frag_max_blocks = frag;
+        frag_sum_blocks += frag;
+        frag_samples++;
+        return frag;
     }
 
     int find_contiguous_space(int needed) const {
@@ -118,7 +131,7 @@ public:
         : disk_size_mb(disk_mb),
           block_size_kb(block_kb),
           block_size_bytes(block_kb * 1024),
-          total_blocks((disk_mb * 1024) / block_kb),
+          total_blocks(static_cast<int>((static_cast<long long>(disk_mb) * 1024LL) / block_kb)),
           free_blocks(total_blocks),
           mechanism(mech),
           min_file_kb(min_kb),
@@ -251,7 +264,7 @@ public:
         next_file_id++;
         files_created++;
 
-        int ext_frag = calculate_external_fragmentation_blocks();
+        int ext_frag = record_fragmentation();
         std::cout << "[CREAR] Archivo #" << f.id << " (" << f.size_kb << " KB) -> "
                   << f.total_blocks_used << " bloques asignados (Inicio: #" << f.start_block << "). "
                   << "Libres: " << free_blocks << "/" << total_blocks
@@ -282,7 +295,7 @@ public:
         files.erase(files.begin() + static_cast<std::ptrdiff_t>(idx));
         files_deleted++;
 
-        int ext_frag = calculate_external_fragmentation_blocks();
+        int ext_frag = record_fragmentation();
         std::cout << "[ELIMINAR] Archivo #" << f.id << " eliminado (" << f.total_blocks_used
                   << " bloques liberados). Libres: " << free_blocks << "/" << total_blocks
                   << " | Frag. externa: " << ext_frag << " bloques.\n";
@@ -341,10 +354,12 @@ public:
 
         total_accesses += accesses;
         access_operations++;
+        int ext_frag = record_fragmentation();
 
         std::cout << "[ACCESO] Archivo #" << f.id << " | Posicion logica: byte " << logical_byte
                   << " (bloque logico " << logical_block << ") -> Bloque fisico: #" << physical_block
-                  << " | Accesos requeridos: " << accesses << "\n";
+                  << " | Accesos requeridos: " << accesses
+                  << " | Frag. externa: " << ext_frag << " bloques.\n";
     }
 
     void run() {
@@ -405,62 +420,103 @@ public:
         std::cout << "Archivos activos:      " << files.size() << "\n";
         std::cout << "Fragmentacion externa: " << ext_frag_blocks << " bloques ("
                   << (ext_frag_blocks * block_size_kb) << " KB | " << ext_frag_pct << "% del disco)\n";
+        double frag_avg = (frag_samples > 0)
+                              ? (static_cast<double>(frag_sum_blocks) / static_cast<double>(frag_samples))
+                              : 0.0;
+        std::cout << "Frag. externa maxima:  " << frag_max_blocks << " bloques\n";
+        std::cout << "Frag. externa promedio:" << " " << frag_avg << " bloques\n";
         std::cout << "Accesos realizados:    " << access_operations << "\n";
         std::cout << "Promedio de accesos:   " << avg_accesses << " accesos/operacion\n";
         std::cout << "=============================================\n";
     }
 };
 
-int read_positive_int(const std::string& prompt) {
-    int val;
+std::string read_line(const std::string& prompt) {
+    std::string line;
+    std::cout << prompt;
+    if (!std::getline(std::cin, line)) {
+        std::cout << "\nEntrada terminada, saliendo.\n";
+        std::exit(1);
+    }
+    return line;
+}
+
+std::string trim(const std::string& s) {
+    size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return "";
+    size_t e = s.find_last_not_of(" \t\r\n");
+    return s.substr(b, e - b + 1);
+}
+
+long long parse_positive(const std::string& text) {
+    std::string t = trim(text);
+    if (t.empty() || t.size() > 10) return -1;
+    for (char c : t) {
+        if (!std::isdigit(static_cast<unsigned char>(c))) return -1;
+    }
+    long long v = std::stoll(t);
+    return v > 0 ? v : -1;
+}
+
+int read_positive_int(const std::string& prompt, long long max_value) {
     while (true) {
-        std::cout << prompt;
-        if (std::cin >> val && val > 0) {
-            return val;
+        long long v = parse_positive(read_line(prompt));
+        if (v > 0 && v <= max_value) {
+            return static_cast<int>(v);
         }
-        std::cout << "Error: ingrese un numero entero positivo valido.\n";
-        std::cin.clear();
-        std::cin.ignore(10000, '\n');
+        std::cout << "Error: ingrese un numero entero entre 1 y " << max_value << ".\n";
     }
 }
 
-int main() {
-    std::cout << "=== Simulador de Asignacion de Archivos (SO) ===\n";
-
-    int disk_mb = read_positive_int("Tamano del disco (MB): ");
-    int block_kb = 0;
-    while (true) {
-        block_kb = read_positive_int("Tamano de cada bloque (KB): ");
-        if (block_kb <= disk_mb * 1024 && (block_kb * 1024) > 8) {
-            break;
-        }
-        std::cout << "Error: el tamano del bloque debe ser menor o igual al disco ("
-                  << (disk_mb * 1024) << " KB).\n";
-    }
-
-    int mech_input = 0;
+int read_mechanism() {
     while (true) {
         std::cout << "Mecanismo de asignacion:\n"
                   << "  1. Contigua\n"
                   << "  2. Enlazada\n"
-                  << "  3. Indexada\n"
-                  << "Seleccione (1-3): ";
-        if (std::cin >> mech_input && mech_input >= 1 && mech_input <= 3) {
+                  << "  3. Indexada\n";
+        std::string t = trim(read_line("Seleccione (1-3, o el nombre): "));
+        for (char& c : t) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (t == "1" || t == "contigua") return 1;
+        if (t == "2" || t == "enlazada") return 2;
+        if (t == "3" || t == "indexada") return 3;
+        std::cout << "Error: seleccione 1, 2 o 3.\n";
+    }
+}
+
+int main() {
+    const long long MAX_DISK_MB = 1048576;
+    const long long MAX_BLOCK_KB = 1048576;
+    const long long MAX_TOTAL_BLOCKS = 10000000;
+
+    std::cout << "=== Simulador de Asignacion de Archivos (SO) ===\n";
+
+    int disk_mb = read_positive_int("Tamano del disco (MB): ", MAX_DISK_MB);
+    long long disk_kb = static_cast<long long>(disk_mb) * 1024;
+
+    int block_kb = 0;
+    while (true) {
+        block_kb = read_positive_int("Tamano de cada bloque (KB): ", MAX_BLOCK_KB);
+        if (block_kb > disk_kb) {
+            std::cout << "Error: el bloque no puede ser mas grande que el disco (" << disk_kb << " KB).\n";
+        } else if (disk_kb / block_kb > MAX_TOTAL_BLOCKS) {
+            std::cout << "Error: demasiados bloques (" << disk_kb / block_kb
+                      << "). Use bloques mas grandes o un disco mas chico (maximo "
+                      << MAX_TOTAL_BLOCKS << " bloques).\n";
+        } else {
             break;
         }
-        std::cout << "Error: seleccione 1, 2 o 3.\n";
-        std::cin.clear();
-        std::cin.ignore(10000, '\n');
     }
 
-    int min_kb = read_positive_int("Tamano minimo de archivo (KB): ");
+    int mech_input = read_mechanism();
+
+    int min_kb = read_positive_int("Tamano minimo de archivo (KB): ", disk_kb);
     int max_kb = 0;
     while (true) {
-        max_kb = read_positive_int("Tamano maximo de archivo (KB): ");
-        if (max_kb >= min_kb && max_kb <= disk_mb * 1024) {
+        max_kb = read_positive_int("Tamano maximo de archivo (KB): ", disk_kb);
+        if (max_kb >= min_kb) {
             break;
         }
-        std::cout << "Error: el maximo debe ser >= al minimo y <= al tamano del disco.\n";
+        std::cout << "Error: el maximo debe ser mayor o igual al minimo (" << min_kb << " KB).\n";
     }
 
     DiskSimulator sim(disk_mb, block_kb, static_cast<Mechanism>(mech_input), min_kb, max_kb);
