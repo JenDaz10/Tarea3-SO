@@ -3,7 +3,7 @@
 Simulador en C++17 de asignación de archivos en almacenamiento secundario. Implementa los tres mecanismos vistos en clase: asignación **contigua**, **enlazada** e **indexada**.
 
 **Integrante:** _Yeny Diaz_
-**Video de demostración:** _(por grabar)_
+**Video de demostración:** https://youtu.be/VJTTpN6uax8
 
 ## Cómo compilar y ejecutar
 
